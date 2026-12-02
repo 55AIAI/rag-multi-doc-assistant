@@ -42,7 +42,9 @@ jobs:
           POSTGRES_USER: rag
           POSTGRES_PASSWORD: test-only-password
         ports: ['5432:5432']
-        options: --health-cmd 'pg_isready -U rag -d rag_test' --health-interval 5s --health-timeout 3s --health-retries 20
+        options: >-
+          --health-cmd "pg_isready -U rag -d rag_test"
+          --health-interval 5s --health-timeout 3s --health-retries 20
     env:
       DATABASE_URL: postgresql+psycopg://rag:test-only-password@127.0.0.1:5432/rag_test
       TEST_POSTGRES_URL: postgresql+psycopg://rag:test-only-password@127.0.0.1:5432/rag_test
