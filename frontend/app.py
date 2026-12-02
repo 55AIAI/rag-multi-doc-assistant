@@ -9,16 +9,38 @@ API = os.getenv("API_URL", "http://localhost:8000")
 st.set_page_config(page_title="Private RAG Assistant", page_icon="📚", layout="wide")
 
 
+class AuthenticationExpired(ValueError):
+    pass
+
+
 def request(method, path, **kwargs):
     headers = {"Authorization": "Bearer " + st.session_state.token} if st.session_state.get("token") else {}
     try:
         with httpx.Client(timeout=180) as client:
             response = client.request(method, API + path, headers=headers, **kwargs)
+        if response.status_code == 401 and st.session_state.get("token"):
+            raise AuthenticationExpired("Your session expired. Sign in again.")
         if response.status_code >= 400:
             raise ValueError(str(response.json().get("detail", "Request failed")))
         return response.json() if response.content else None
     except httpx.RequestError as exc:
         raise ValueError("Backend is unavailable") from exc
+
+
+def show_sources(references):
+    for index, source in enumerate(references, 1):
+        with st.container(border=True):
+            citation = source.get("citation") or index
+            page = str(source["page"]) if source.get("page") else "n/a"
+            st.text(f"[{citation}] {source['filename']} · page {page} · chunk {source['chunk_index']}")
+            st.text(source["preview"])
+            scores = []
+            if source.get("distance") is not None:
+                scores.append(f"Vector distance: {source['distance']:.4f} (smaller is closer)")
+            if source.get("rerank_score") is not None:
+                scores.append(f"Reranker score: {source['rerank_score']:.4f}")
+            if scores:
+                st.caption(" · ".join(scores) + " · Retrieval scores are not confidence percentages.")
 
 
 if not st.session_state.get("token"):
@@ -47,9 +69,13 @@ if not st.session_state.get("token"):
 
 try:
     profile = request("GET", "/auth/me")
-except ValueError:
+except AuthenticationExpired:
     st.session_state.clear()
     st.rerun()
+except ValueError as exc:
+    st.error(str(exc))
+    st.button("Retry connection")
+    st.stop()
 
 with st.sidebar:
     st.title("📚 Documents")
@@ -71,9 +97,15 @@ with st.sidebar:
         ready = [doc for doc in documents if doc["status"] == "ready"]
         selected = st.multiselect("Search in", [doc["id"] for doc in ready],
             format_func=lambda did: next(doc["filename"] + " (" + did[:8] + ")" for doc in ready if doc["id"] == did))
+        st.caption("No selection searches all ready documents in your account.")
     except ValueError as exc:
         st.error(str(exc))
-        documents, selected = [], []
+        documents, ready, selected = [], [], []
+    with st.expander("Retrieval settings"):
+        k = st.number_input("Candidate passages", min_value=1, max_value=30, value=10)
+        top_k = st.number_input("Sources to show", min_value=1, max_value=min(10, k), value=min(3, k))
+        use_reranker = st.checkbox("Rerank passages", value=True)
+        st.caption("Reranking may download a model on the first search.")
     st.divider()
     st.subheader("Chats")
     with st.form("new_chat"):
@@ -100,14 +132,47 @@ with st.sidebar:
         st.error(str(exc))
 
 st.title("Document assistant")
-chat_tab, library_tab = st.tabs(["Chat", "Document library"])
+chat_tab, search_tab, library_tab = st.tabs(["Chat", "Search sources", "Document library"])
+settings = {"document_ids": selected or None, "k": k, "top_k": top_k, "rerank": use_reranker}
+scope = sorted(selected or [doc["id"] for doc in ready])
+with search_tab:
+    st.subheader("Find evidence in your documents")
+    st.caption("Retrieve excerpts without calling the LLM. No Qwen API key is required.")
+    with st.form("source_search"):
+        search_question = st.text_input("Search question", max_chars=8000)
+        submitted = st.form_submit_button("Find sources", type="primary", disabled=not ready)
+    if not ready:
+        st.info("Upload and process a document to search its contents.")
+    if submitted:
+        if not search_question.strip():
+            st.warning("Enter a question to search for.")
+        else:
+            try:
+                with st.spinner("Searching your documents…"):
+                    result = request("POST", "/rag/search", json={"question": search_question, **settings})
+                st.session_state.source_search_result = {
+                    "question": search_question, "settings": settings, "scope": scope, "result": result}
+            except ValueError as exc:
+                st.session_state.pop("source_search_result", None)
+                st.error(str(exc))
+    saved = st.session_state.get("source_search_result")
+    if saved and saved["settings"] == settings and saved["scope"] == scope:
+        result = saved["result"]
+        st.text("Question: " + saved["question"])
+        st.caption(f"{len(result['sources'])} excerpts · server retrieval {result['retrieval_ms']:.2f} ms")
+        if result["sources"]:
+            show_sources(result["sources"])
+        else:
+            st.info("No excerpts found in the selected documents.")
+    elif saved:
+        st.info("Documents or retrieval settings changed. Search again to refresh the excerpts.")
 with library_tab:
     if not documents:
         st.info("Upload a document to start.")
     for document in documents:
         with st.container(border=True):
             left, right = st.columns([4, 1])
-            left.markdown("**" + document["filename"] + "**")
+            left.text(document["filename"])
             left.caption(f"{document['status']} · {document['file_size']} bytes · {document['chunk_count']} chunks")
             if right.button("Delete", key="delete_" + document["id"]):
                 try:
@@ -116,6 +181,9 @@ with library_tab:
                 except ValueError as exc:
                     st.error(str(exc))
 with chat_tab:
+    answer_mode = st.radio("Answer mode", ["extractive", "qwen"], horizontal=True,
+        format_func=lambda value: "Exact excerpts (no LLM)" if value == "extractive" else "Qwen (API key required)")
+    st.caption("Exact excerpts quote retrieved text. Qwen generates an answer from the same sources.")
     chat_id = st.session_state.get("chat_id")
     if not chat_id:
         st.info("Create a chat in the sidebar.")
@@ -130,18 +198,17 @@ with chat_tab:
                 st.markdown(message["content"])
                 if message["sources"]:
                     with st.expander("Sources"):
-                        for source in message["sources"]:
-                            st.caption(f"{source['filename']} · page {source['page'] or 'n/a'} · chunk {source['chunk_index']}")
-                            st.text(source["preview"])
+                        show_sources(message["sources"])
         if question := st.chat_input("Ask about your documents"):
             with st.chat_message("user"):
                 st.markdown(question)
-            payload = {"question": question, "chat_id": chat_id, "document_ids": selected or None}
+            payload = {"question": question, "chat_id": chat_id, "answer_mode": answer_mode, **settings}
             with st.chat_message("assistant"):
                 answer_box = st.empty()
                 answer = ""
                 references = []
                 error = None
+                completed = False
                 try:
                     with httpx.Client(timeout=180) as client, client.stream(
                             "POST", API + "/rag/query/stream", json=payload,
@@ -160,13 +227,15 @@ with chat_tab:
                                     answer_box.markdown(answer + "▌")
                                 elif kind == "error":
                                     error = data
+                                elif kind == "done":
+                                    completed = True
                     answer_box.markdown(answer)
                     if error:
                         st.error(error)
+                    elif not completed:
+                        st.error("Connection ended before completion was confirmed. Reload the chat before retrying.")
                     elif references:
                         with st.expander("Sources"):
-                            for source in references:
-                                st.caption(f"{source['filename']} · page {source['page'] or 'n/a'}")
-                                st.text(source["preview"])
+                            show_sources(references)
                 except (httpx.HTTPError, ValueError) as exc:
                     st.error(str(exc))

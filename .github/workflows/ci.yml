@@ -1,28 +1,39 @@
-name: Python checks
+name: RAG checks
 on:
-  pull_request:
   push:
     branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
 jobs:
-  fast:
-    runs-on: ubuntu-latest
+  application:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements*.txt
+            frontend/requirements.txt
       - run: python -m pip install torch==2.14.1+cpu --index-url https://download.pytorch.org/whl/cpu
-      - run: python -m pip install -r backend/requirements-dev.txt
-      - run: python -m compileall -q backend/app frontend/app.py
-      - run: python -m ruff check backend frontend evaluation
-      - run: python -m pytest backend/tests -q
+      - run: python -m pip install -r backend/requirements-dev.txt -r frontend/requirements.txt
+      - run: python -m pip check
+      - run: python -m compileall -q backend/app frontend scripts
+      - run: python -m ruff check backend frontend evaluation scripts
+      - run: python -m pytest backend/tests frontend/tests -q -m 'not integration'
         env:
           PYTHONPATH: backend
-          DATABASE_URL: sqlite+pysqlite:///:memory:
-          JWT_SECRET: ci-only-secret-at-least-thirty-two-bytes
-          DATA_DIR: ${{ runner.temp }}/rag-test
+          DATA_DIR: ${{ runner.temp }}/rag-tests
+      - run: python -m alembic upgrade head && python -m alembic check
+        working-directory: backend
+        env:
+          DATABASE_URL: sqlite:///${{ runner.temp }}/rag-migrations.sqlite3
+          JWT_SECRET: ci-only-key-at-least-thirty-two-bytes
   postgres:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       db:
         image: postgres:16-alpine
@@ -30,23 +41,55 @@ jobs:
           POSTGRES_DB: rag_test
           POSTGRES_USER: rag
           POSTGRES_PASSWORD: test-only-password
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U rag -d rag_test"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
+        ports: ['5432:5432']
+        options: --health-cmd 'pg_isready -U rag -d rag_test' --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      DATABASE_URL: postgresql+psycopg://rag:test-only-password@127.0.0.1:5432/rag_test
+      TEST_POSTGRES_URL: postgresql+psycopg://rag:test-only-password@127.0.0.1:5432/rag_test
+      JWT_SECRET: ci-only-key-at-least-thirty-two-bytes
+      PYTHONPATH: backend
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
       - run: python -m pip install torch==2.14.1+cpu --index-url https://download.pytorch.org/whl/cpu
       - run: python -m pip install -r backend/requirements-dev.txt
+      - run: python -m alembic upgrade head && python -m alembic check
+        working-directory: backend
+        env:
+          PYTHONPATH: .
       - run: python -m pytest backend/tests -q -m integration
         env:
-          PYTHONPATH: backend
-          DATABASE_URL: sqlite+pysqlite:///:memory:
-          JWT_SECRET: ci-only-secret-at-least-thirty-two-bytes
-          TEST_POSTGRES_URL: postgresql+psycopg://rag:test-only-password@127.0.0.1:5432/rag_test
+          DATA_DIR: ${{ runner.temp }}/rag-pg
+  docker:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t rag-backend:release backend
+      - run: docker build -t rag-frontend:release frontend
+  public-demo:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test demo/retrieval.test.mjs
+      - run: npm install --prefix "$RUNNER_TEMP/rag-browser" --no-package-lock playwright@1.55.0
+      - name: Browser workflow
+        env:
+          NODE_PATH: ${{ runner.temp }}/rag-browser/node_modules
+          QA_OUTPUT: ${{ runner.temp }}/rag-demo-qa
+        run: |
+          python scripts/serve_demo.py >/tmp/rag-demo.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID || true' EXIT
+          node scripts/demo_browser.cjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: demo-browser-evidence
+          path: ${{ runner.temp }}/rag-demo-qa

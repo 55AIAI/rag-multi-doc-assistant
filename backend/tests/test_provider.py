@@ -103,3 +103,103 @@ def test_stream_retries_before_first_token(monkeypatch):
     monkeypatch.setattr(rag.asyncio, "sleep", no_wait)
     assert asyncio.run(collect()) == ["Hello"]
     assert len(attempts) == 2
+
+
+@pytest.mark.parametrize("body", [
+    'data: {"choices":[{"delta":{"content":"Partial"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"Partial"},"finish_reason":"length"}]}\n\ndata: [DONE]\n',
+    'data: invalid-json\n\ndata: [DONE]\n',
+    'data: {"choices":[{"delta":{"content":42}}]}\n\ndata: [DONE]\n',
+    'data: [DONE]\n',
+    'data: {"choices":[{"delta":{"content":"   "}}]}\n\ndata: [DONE]\n',
+])
+def test_incomplete_or_invalid_stream_is_rejected(monkeypatch, body):
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(rag.httpx, "AsyncClient", lambda **kwargs: original_client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, text=body)), **kwargs))
+    monkeypatch.setenv("QWEN_API_KEY", "test-only")
+
+    async def collect():
+        return [token async for token in rag.qwen_stream([])]
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(collect())
+
+
+@pytest.mark.parametrize("choice", [
+    {"message": {"content": None}},
+    {"message": {"content": "   "}},
+    {"message": {"content": "Partial"}, "finish_reason": "length"},
+    {"message": {"content": ["not", "text"]}},
+])
+def test_incomplete_or_empty_answer_is_rejected(monkeypatch, choice):
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(rag.httpx, "AsyncClient", lambda **kwargs: original_client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"choices": [choice]})), **kwargs))
+    monkeypatch.setenv("QWEN_API_KEY", "test-only")
+    with pytest.raises(RuntimeError):
+        asyncio.run(rag.qwen_answer([]))
+
+
+def test_truncated_provider_stream_does_not_save_partial_exchange(client, monkeypatch):
+    headers = account(client, "truncatedstream")
+    chat = client.post("/chats", json={"title": "Truncated"}, headers=headers).json()["id"]
+    monkeypatch.setattr(rag, "add_chunks", lambda *args: None)
+    doc = client.post("/documents", headers=headers, files={"file": ("answer.txt", b"Answer is 42")}).json()
+    monkeypatch.setattr(rag, "search", lambda *args: [{"text": "Answer is 42", "metadata": {
+        "document_id": doc["id"], "filename": "answer.txt", "page": 0, "chunk_index": 0}}])
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(rag.httpx, "AsyncClient", lambda **kwargs: original_client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200,
+            text='data: {"choices":[{"delta":{"content":"Partial answer"}}]}\n\n')), **kwargs))
+    monkeypatch.setenv("QWEN_API_KEY", "test-only")
+    response = client.post("/rag/query/stream", headers=headers,
+                           json={"question": "What?", "chat_id": chat})
+    assert "Partial answer" in response.text
+    assert "event: error" in response.text and "event: done" not in response.text
+    assert client.get("/chats/" + chat + "/messages", headers=headers).json() == []
+
+
+def test_source_search_needs_no_llm_key_and_does_not_write_chat(client, monkeypatch):
+    headers = account(client, "searchonly")
+    chat = client.post("/chats", json={"title": "Read only"}, headers=headers).json()["id"]
+    monkeypatch.setattr(rag, "add_chunks", lambda *args: None)
+    doc = client.post("/documents", headers=headers, files={"file": ("answer.txt", b"Answer is 42")}).json()
+    calls = []
+
+    def search(question, owner, ids, k, rerank, top_k):
+        calls.append((question, ids, k, rerank, top_k))
+        return [{"text": "Answer is 42", "metadata": {
+            "document_id": doc["id"], "filename": "answer.txt", "page": 0, "chunk_index": 0}}]
+
+    monkeypatch.setattr(rag, "search", search)
+    monkeypatch.delenv("QWEN_API_KEY", raising=False)
+    response = client.post("/rag/search", headers=headers, json={
+        "question": "  What?  ", "chat_id": chat, "document_ids": [doc["id"]],
+        "k": 7, "top_k": 2, "rerank": False})
+    assert response.status_code == 200
+    assert response.json()["sources"][0]["citation"] == 1
+    assert calls == [("What?", [doc["id"]], 7, False, 2)]
+    assert client.get("/chats/" + chat + "/messages", headers=headers).json() == []
+
+
+@pytest.mark.parametrize("endpoint", ["/rag/query", "/rag/query/stream"])
+def test_extractive_chat_uses_real_excerpts_without_llm(client, monkeypatch, endpoint):
+    headers = account(client, "extractiveuser")
+    chat = client.post("/chats", json={"title": "Excerpts"}, headers=headers).json()["id"]
+    monkeypatch.setattr(rag, "add_chunks", lambda *args: None)
+    doc = client.post("/documents", headers=headers, files={"file": ("notes.txt", b"The warranty is 24 months.")}).json()
+    monkeypatch.setattr(rag, "search", lambda *args: [{"text": "The warranty is 24 months.", "metadata": {
+        "document_id": doc["id"], "filename": "notes.txt", "page": 0, "chunk_index": 0}}])
+    monkeypatch.delenv("QWEN_API_KEY", raising=False)
+    response = client.post(endpoint, headers=headers, json={
+        "question": "Warranty?", "chat_id": chat, "answer_mode": "extractive", "rerank": False})
+    assert response.status_code == 200
+    if endpoint.endswith("stream"):
+        assert "event: done" in response.text and "event: error" not in response.text
+    else:
+        assert response.json()["sources"][0]["citation"] == 1
+    history = client.get("/chats/" + chat + "/messages", headers=headers).json()
+    assert [message["role"] for message in history] == ["user", "assistant"]
+    assert "not an LLM-generated answer" in history[-1]["content"]
+    assert "[1] notes.txt\nThe warranty is 24 months." in history[-1]["content"]

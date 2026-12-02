@@ -6,11 +6,12 @@ import time
 import uuid
 import zipfile
 from pathlib import Path
+from typing import Literal
 
 import httpx
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -20,7 +21,7 @@ from .core import DATA_DIR, MAX_UPLOAD_BYTES, SessionLocal, current_user, db_ses
 from .models import Chat, Document, Message, User
 from .schemas import Answer, ChatPublic, DocumentPublic, MessagePublic, SearchResult, Token, UserPublic
 
-app = FastAPI(title="Private RAG Assistant", version="1.0.0")
+app = FastAPI(title="Private RAG Assistant", version="1.1.0")
 
 
 class Registration(BaseModel):
@@ -49,6 +50,15 @@ class QueryInput(BaseModel):
     k: int = Field(default=10, ge=1, le=30)
     top_k: int = Field(default=3, ge=1, le=10)
     rerank: bool = True
+    answer_mode: Literal["qwen", "extractive"] = "qwen"
+
+    @field_validator("question")
+    @classmethod
+    def nonempty_question(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("Question must contain text")
+        return value
 
 
 def user_view(user):
@@ -286,6 +296,8 @@ async def query(body: QueryInput, user: User = Depends(current_user), db: Sessio
     references = rag.sources(items)
     if not items:
         answer = "I don't know based on the provided documents."
+    elif body.answer_mode == "extractive":
+        answer = rag.extractive_answer(items)
     else:
         try:
             answer = await rag.qwen_answer(rag.llm_messages(body.question, items, history))
@@ -311,6 +323,9 @@ async def stream_query(body: QueryInput, request: Request, user: User = Depends(
         if not items:
             answer = "I don't know based on the provided documents."
             yield event("token", answer)
+        elif body.answer_mode == "extractive":
+            answer = rag.extractive_answer(items)
+            yield event("token", answer)
         else:
             answer = ""
             try:
@@ -320,7 +335,7 @@ async def stream_query(body: QueryInput, request: Request, user: User = Depends(
                     answer += token
                     yield event("token", token)
             except (RuntimeError, httpx.HTTPError):
-                yield event("error", "LLM provider unavailable")
+                yield event("error", "Generation did not complete. The partial answer was not saved.")
                 return
         if await request.is_disconnected():
             return

@@ -31,6 +31,7 @@ class ChatPublic(BaseModel):
 
 
 class Source(BaseModel):
+    citation: int | None = None
     document_id: str
     filename: str
     page: int | None

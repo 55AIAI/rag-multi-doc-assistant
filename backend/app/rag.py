@@ -129,13 +129,19 @@ def search(query: str, owner_id: str, document_ids: list[str], k: int = 10,
 
 
 def sources(items):
-    return [{"document_id": item["metadata"]["document_id"],
+    return [{"citation": index, "document_id": item["metadata"]["document_id"],
              "filename": item["metadata"]["filename"],
              "page": item["metadata"]["page"] or None,
              "chunk_index": item["metadata"]["chunk_index"],
-             "preview": item["text"][:400],
+             "preview": item["text"],
              "distance": item.get("distance"),
-             "rerank_score": item.get("rerank_score")} for item in items]
+             "rerank_score": item.get("rerank_score")} for index, item in enumerate(items, 1)]
+
+
+def extractive_answer(items: list):
+    excerpts = [f"[{index}] {item['metadata']['filename']}\n{item['text']}"
+                for index, item in enumerate(items, 1)]
+    return "Retrieved excerpts — not an LLM-generated answer:\n\n" + "\n\n".join(excerpts)
 
 
 def llm_messages(query: str, items: list, history: list):
@@ -164,14 +170,20 @@ async def qwen_answer(messages: list):
             try:
                 response = await client.post(LLM_URL, headers=headers, json=payload)
                 response.raise_for_status()
-                return response.json()["choices"][0]["message"]["content"]
+                choice = response.json()["choices"][0]
+                answer = choice["message"]["content"]
+                if choice.get("finish_reason") not in (None, "stop"):
+                    raise RuntimeError("LLM response did not complete")
+                if not isinstance(answer, str) or not answer.strip():
+                    raise RuntimeError("Empty or invalid LLM response")
+                return answer
             except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
                 if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code not in (429, 500, 502, 503, 504):
                     raise RuntimeError("LLM request rejected") from exc
                 if attempt == 2:
                     raise RuntimeError("LLM provider unavailable") from exc
                 await asyncio.sleep(2 ** attempt)
-            except (KeyError, IndexError, ValueError) as exc:
+            except (KeyError, IndexError, ValueError, TypeError, AttributeError) as exc:
                 raise RuntimeError("Invalid LLM response") from exc
 
 
@@ -180,22 +192,35 @@ async def qwen_stream(messages: list):
     async with httpx.AsyncClient(timeout=60) as client:
         for attempt in range(3):
             emitted = False
+            has_text = False
             try:
                 async with client.stream("POST", LLM_URL, headers=headers, json=payload) as response:
                     response.raise_for_status()
                     async for line in response.aiter_lines():
-                        if line.startswith("data: "):
-                            data = line[6:]
+                        if line.startswith("data:"):
+                            data = line[5:].lstrip()
                             if data == "[DONE]":
+                                if not has_text:
+                                    raise RuntimeError("Empty LLM response")
                                 return
                             try:
-                                delta = json.loads(data)["choices"][0].get("delta", {})
-                                if delta.get("content"):
+                                chunk = json.loads(data)
+                                # Usage-only chunks contain an empty choices list.
+                                if chunk.get("choices") == [] and "usage" in chunk:
+                                    continue
+                                choice = chunk["choices"][0]
+                                if choice.get("finish_reason") not in (None, "stop"):
+                                    raise RuntimeError("LLM response did not complete")
+                                content = choice.get("delta", {}).get("content")
+                                if content is not None and not isinstance(content, str):
+                                    raise RuntimeError("Invalid LLM token")
+                                if content:
                                     emitted = True
-                                    yield delta["content"]
-                            except (ValueError, KeyError, IndexError):
-                                continue
-                    return
+                                    has_text = has_text or bool(content.strip())
+                                    yield content
+                            except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+                                raise RuntimeError("Invalid LLM stream") from exc
+                    raise RuntimeError("LLM stream ended before completion")
             except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
                 retryable = not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code in (429, 500, 502, 503, 504)
                 if emitted or attempt == 2 or not retryable:

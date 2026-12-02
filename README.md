@@ -1,5 +1,14 @@
 # Private RAG Multi-Document Assistant
 
+[Open public demo](https://55aiai.github.io/rag-multi-doc-assistant/) ·
+[Release checks](https://github.com/55AIAI/rag-multi-doc-assistant/actions/workflows/ci.yml) ·
+[Portfolio walkthrough](docs/portfolio.md)
+
+The public demo runs in the visitor's browser: upload UTF-8 TXT/CSV/MD documents,
+select sources, ask a question and inspect exact passages ranked by BM25. It makes
+no LLM calls and does not upload documents to a server. The full application below
+uses authenticated accounts, MiniLM/Chroma retrieval and optional Qwen generation.
+
 A local document question answering application with account based isolation. Users upload PDF, DOCX, TXT or CSV files, search their own indexed chunks, and chat with Qwen using cited excerpts. Streamlit talks exclusively to FastAPI. PostgreSQL stores identities, document metadata and conversations; Chroma stores embeddings.
 
 ## Problem and features
@@ -19,6 +28,42 @@ flowchart LR
 ```
 
 Upload: bounded file read → format validation → text extraction → chunks of up to 1000 characters with 200 overlap → MiniLM embeddings → Chroma vectors tagged with server assigned owner and document IDs. Query: authenticate → verify requested document IDs → owner filtered semantic search → optional CrossEncoder rerank → Qwen answer → source metadata. Empty search results do not call the LLM. Retrieved excerpts are marked as untrusted data in the prompt.
+
+## Evidence review improvements
+
+- **Search sources** in the interface retrieves passages without calling Qwen or
+  requiring its API key. Choose documents, candidate count, source count and reranking
+  in the sidebar. Empty document selection searches all ready documents in your account.
+- Sources carry `[1]`, `[2]` numbers matching the order supplied to the LLM and show the
+  complete retrieved chunk. Vector distances and reranker scores are displayed as raw
+  retrieval scores, not confidence percentages. Numbering does not prove answer accuracy.
+- Missing stream completion, invalid tokens, empty output and token-limit truncation
+  produce an error instead of a saved partial answer. The UI requires a `done` event
+  before showing generation as complete.
+- A temporary backend outage preserves the UI session and offers a reconnect button.
+- Chat has an **Exact excerpts (no LLM)** mode. It retrieves and saves cited excerpts
+  without a Qwen key; select **Qwen** for model-generated answers. API callers can
+  set `answer_mode` to `extractive` or `qwen` (the backward-compatible default).
+
+[Verification notes and screenshot](docs/improvements.md)
+
+### Local workspace without Docker
+
+With Python dependencies installed (Python 3.12 is recommended):
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r backend/requirements.txt -r frontend/requirements.txt
+.venv\Scripts\python.exe scripts/run_local.py
+```
+
+Open **http://127.0.0.1:8502**, create an account, upload a small TXT document and open
+**Search sources**. The launcher uses SQLite under ignored `runtime/local/`, binds both
+servers to localhost and generates a process-local signing key. Restarting requires a
+new sign-in; account and document data remain on disk. Stop both servers with Ctrl+C.
+Embedding and reranking models may download on first use; Qwen is needed only for
+generated chat answers. This convenience workspace does not replace the PostgreSQL
+deployment below.
 
 ## Quick start
 
@@ -61,7 +106,22 @@ Passwords use salted scrypt; tokens are HMAC SHA256 signed with expiration. SQL 
 
 Uploads and embedding calls are synchronous per request after bounded file reads, so large documents can occupy a worker. Chroma and PostgreSQL are separate stores without distributed transactions. A failed indexing or deletion operation can require cleanup. Streamed answers are saved only after completion; disconnects do not save partial messages. No rate limiting, malware scanning or OCR is included. Prompt injection defenses cannot guarantee LLM behavior. Source previews expose document text to its owner.
 
-The original Git history already contains `rag_app/chats.json` and `rag_app/data/data.pdf`. This implementation does not read or migrate their contents. Ignore rules do not erase history; assess sensitivity and rotate exposed secrets before public release. See [security notes](docs/security.md).
+Legacy chat data and the uploaded PDF are removed from the current source tree and
+remain ignored locally. Earlier Git commits can still contain those files; this
+release does not rewrite history or migrate prototype data. The public demo ships
+only the synthetic examples in `demo/retrieval.mjs`. See [security notes](docs/security.md).
+
+## Public demo development
+
+```powershell
+python scripts/serve_demo.py
+node --test demo/retrieval.test.mjs
+```
+
+Open http://127.0.0.1:5090. The demo uses no npm dependencies, external fonts or model
+downloads. Files and question history exist only in the tab's memory and are cleared
+on reload. The GitHub Pages workflow deploys the exact source commit only after
+application, PostgreSQL, Docker and browser checks pass.
 
 ## Roadmap
 

@@ -53,8 +53,26 @@ def test_empty_context_and_history_not_duplicated(client):
 def test_sources_preserve_metadata():
     item = {"text": "A private chunk", "distance": 0.2, "rerank_score": 0.9,
             "metadata": {"document_id": "d", "filename": "notes.pdf", "page": 2, "chunk_index": 3}}
-    assert rag.sources([item]) == [{"document_id": "d", "filename": "notes.pdf", "page": 2,
+    assert rag.sources([item]) == [{"citation": 1, "document_id": "d", "filename": "notes.pdf", "page": 2,
         "chunk_index": 3, "preview": "A private chunk", "distance": 0.2, "rerank_score": 0.9}]
+
+
+def test_source_numbers_match_prompt_and_include_the_full_excerpt():
+    content = "alpha " * 150
+    items = [{"text": content, "metadata": {"document_id": "d", "filename": "notes.txt",
+              "page": 0, "chunk_index": index}} for index in (2, 1)]
+    references = rag.sources(items)
+    assert [source["citation"] for source in references] == [1, 2]
+    assert [source["chunk_index"] for source in references] == [2, 1]
+    assert references[0]["preview"] == content
+    prompt = rag.llm_messages("Question", items, [])[-1]["content"]
+    assert "[1] notes.txt" in prompt and "[2] notes.txt" in prompt
+
+
+def test_blank_search_question_is_rejected(client):
+    headers = account(client, "blankquestion")
+    for route in ("/rag/search", "/rag/query", "/rag/query/stream"):
+        assert client.post(route, json={"question": "   "}, headers=headers).status_code == 422
 
 
 def test_unavailable_provider_without_key(monkeypatch):

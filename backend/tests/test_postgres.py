@@ -37,3 +37,53 @@ def test_postgres_models_and_cascade():
     finally:
         Base.metadata.drop_all(engine)
         engine.dispose()
+
+
+@pytest.mark.integration
+def test_postgres_private_api_and_extractive_stream(monkeypatch, tmp_path):
+    url = os.getenv("TEST_POSTGRES_URL")
+    if not url:
+        pytest.skip("TEST_POSTGRES_URL is not set")
+    if make_url(url).database != "rag_test":
+        pytest.fail("Integration tests require the disposable rag_test database")
+    from fastapi.testclient import TestClient
+    from sqlalchemy.orm import sessionmaker
+    from app import main, rag
+    from app.core import db_session
+    from .conftest import account
+    from .test_rag import FakeEmbeddings
+    import chromadb
+
+    engine = create_engine(url)
+    Base.metadata.create_all(engine)
+    maker = sessionmaker(engine, expire_on_commit=False)
+
+    def database():
+        with maker() as session:
+            yield session
+
+    collection = chromadb.PersistentClient(path=str(tmp_path / "vectors")).get_or_create_collection("private_documents")
+    monkeypatch.setattr(rag, "embedding_model", lambda: FakeEmbeddings())
+    monkeypatch.setattr(rag, "collection", lambda: collection)
+    monkeypatch.setattr(main, "SessionLocal", maker)
+    monkeypatch.setattr(main, "DATA_DIR", tmp_path)
+    main.app.dependency_overrides[db_session] = database
+    try:
+        with TestClient(main.app) as client:
+            owner, other = account(client, "pg_owner"), account(client, "pg_other")
+            doc = client.post("/documents", headers=owner, files={"file": ("manual.txt", b"alpha warranty 24 months")})
+            assert doc.status_code == 201, doc.text
+            did = doc.json()["id"]
+            chat = client.post("/chats", headers=owner, json={"title": "Warranty"}).json()["id"]
+            response = client.post("/rag/query/stream", headers=owner, json={
+                "question": "alpha warranty", "chat_id": chat, "rerank": False, "answer_mode": "extractive"})
+            assert "event: done" in response.text and "event: error" not in response.text
+            assert len(client.get("/chats/" + chat + "/messages", headers=owner).json()) == 2
+            assert client.get("/documents", headers=other).json() == []
+            assert client.post("/rag/search", headers=other, json={"question": "alpha", "document_ids": [did]}).status_code == 404
+            assert client.delete("/documents/" + did, headers=owner).status_code == 204
+            assert client.post("/rag/search", headers=owner, json={"question": "alpha"}).json()["sources"] == []
+    finally:
+        main.app.dependency_overrides.clear()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
